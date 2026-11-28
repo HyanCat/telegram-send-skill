@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Send text or a UTF-8 Markdown document to a privately configured Telegram chat."""
+"""Send text, a UTF-8 Markdown document, or an original MP4 to Telegram."""
 import argparse
+import hashlib
 import json
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -30,15 +33,75 @@ def send_document(config, document, caption="", runner=None, *, filename=None):
                                           filename=filename, caption=caption)
 
 
+def send_mp4(config, document, expected_sha256, caption="", *, filename=None):
+    document = Path(document)
+    filename = document.name if filename is None else filename
+    curl_transport.document_metadata(filename, caption, kind="mp4")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
+        raise ValueError("Invalid expected SHA-256")
+    with curl_transport.sealed(source=document, limit=curl_transport.MP4_LIMIT) as descriptor:
+        size = os.fstat(descriptor).st_size
+        if not size:
+            raise ValueError("MP4 is empty")
+        digest = hashlib.sha256()
+        for offset in range(0, size, 65536):
+            digest.update(os.pread(descriptor, 65536, offset))
+        sha256 = digest.hexdigest()
+        if sha256 != expected_sha256.lower():
+            raise ValueError("MP4 SHA-256 does not match")
+        config = Path(config)
+        if config.parent.stat().st_uid != os.getuid():
+            raise ValueError("Private config directory owner does not match")
+        target = curl_transport.load_target(config)
+        result = curl_transport.send_sealed(target, "mp4", descriptor, filename=filename, caption=caption)
+        if result["state"] == "sent":
+            return {**result, "file_name": filename, "file_size": size, "sha256": sha256}
+        return result
+
+
+def report_mp4(result):
+    if result["state"] == "sent":
+        fields = ("state", "message_id", "file_name", "file_size", "sha256")
+        print(json.dumps({field: result[field] for field in fields}))
+        return 0
+    if result["state"] == "rejected":
+        print(f'Telegram rejected the request (HTTP {result["http_status"]}). No retry was made.', file=sys.stderr)
+        return 1
+    if result["state"] == "not_sent":
+        print("Not sent: curl could not start.", file=sys.stderr)
+        return 2
+    print("Delivery unknown. Check the chat before any manually authorized retry.", file=sys.stderr)
+    return 3
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path, help="private configuration file")
     parser.add_argument("message", nargs="?", help="text or document caption; omit to read stdin")
-    parser.add_argument("--document", type=Path, help="UTF-8 Markdown file (at most 20 MiB)")
-    parser.add_argument("--filename", help="optional outgoing .md/.markdown basename (requires --document)")
+    parser.add_argument("--document", type=Path, help="UTF-8 Markdown (20 MiB) or original MP4 (50 MB)")
+    parser.add_argument("--filename", help="optional outgoing basename matching the document type")
+    parser.add_argument("--sha256", help="expected SHA-256 of the original MP4 (required for .mp4)")
     args = parser.parse_args()
     if args.filename is not None and args.document is None:
         parser.error("--filename requires --document")
+    filename = args.filename if args.filename is not None else (args.document.name if args.document else "")
+    if filename.lower().endswith(".mp4"):
+        if args.sha256 is None or args.message is not None:
+            parser.error("MP4 requires --sha256 and takes its optional caption from stdin")
+        try:
+            caption = ""
+            if not sys.stdin.isatty():
+                caption = sys.stdin.buffer.read(4 * curl_transport.CAPTION_LIMIT + 1).decode("utf-8")
+            result = send_mp4(args.config.expanduser(), args.document.expanduser(), args.sha256,
+                              caption, filename=filename)
+        except (OSError, ValueError, RuntimeError):
+            print("Not sent: check the private config, safe .mp4 basename, expected SHA-256, "
+                  "UTF-8 caption (up to 1024 UTF-16 units), and nonempty regular file (up to 50,000,000 bytes).",
+                  file=sys.stderr)
+            return 2
+        return report_mp4(result)
+    if args.sha256 is not None:
+        parser.error("--sha256 is only accepted for an MP4 document")
     try:
         message = args.message
         if message is None:

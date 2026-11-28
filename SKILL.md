@@ -1,9 +1,9 @@
 ---
 name: telegram-send
-description: Send authorized text or UTF-8 Markdown attachments to a configured Telegram chat using a lightweight Linux CLI. Use when the user requests Telegram delivery or bot setup.
+description: Send authorized text, UTF-8 Markdown, or SHA-256-verified original MP4 files to a configured Telegram chat. Use for Telegram delivery or bot setup.
 ---
 
-# Send a Telegram message or Markdown attachment
+# Send Telegram messages and files
 
 Use the included scripts on Linux with Python 3 and `/usr/bin/curl`. Each invocation makes at most one HTTPS request, runs on demand and requires no background service or third-party Python packages. It does not subscribe to task events or change existing bot/background rules.
 
@@ -30,10 +30,19 @@ python3 /path/to/telegram-send/scripts/telegram_send.py --config /path/to/privat
   --document /path/to/report.md < /path/to/summary.txt
 ```
 
-For an attachment without a caption, use the same command with `</dev/null`. `--filename report.md` can override the outgoing basename. A document must be a nonempty regular UTF-8 file, contain no NUL, and be at most 20 MiB. Its outgoing name must end in `.md` or `.markdown`, be at most 128 UTF-8 bytes, and contain only letters, numbers, spaces, `.`, `_`, `-`, `(` or `)`; no leading dot or surrounding whitespace. Rename locally or use `--filename` when needed. Invalid or oversized input fails before sending; shorten the caption rather than sending a separate summary first.
+Markdown attachments must be nonempty regular UTF-8 files without NUL, at most 20 MiB, with an outgoing `.md` or `.markdown` extension.
 
-Use stdin for content that should not appear in command arguments. Exit 0 means Telegram accepted the message for the configured chat (and returned a document receipt for an attachment); it does not prove the person read it. Exit 2 is a local validation error; exit 1 means Telegram rejected the request, curl could not start, or delivery is unknown, as stated in stderr. No response body, token or chat ID is printed.
+Send an original MP4 as a standalone downloadable file. Use the expected SHA-256 from the approved source and keep any separate acceptance text in its own message.
+
+```sh
+python3 /path/to/telegram-send/scripts/telegram_send.py --config /path/to/private/target.conf \
+  --document /path/to/final.mp4 --sha256 "$expected_sha256" < /dev/null
+```
+
+For an MP4 caption, pipe up to 1024 UTF-16 units of UTF-8 text into stdin. The CLI uploads a nonempty regular file up to 50,000,000 bytes using multipart `sendDocument` with MIME `video/mp4`. The same immutable file bytes are used for hash validation and upload. `--filename` can override the `.mp4` basename. For both attachment types, names may contain letters, numbers, spaces and `._()-`, with up to 128 UTF-8 bytes. Leading dots and surrounding whitespace are rejected.
+
+Record each confirmed message separately. For MP4, exit `0` prints a JSON receipt with `message_id`, `file_name`, `file_size`, and `sha256` after validating the chat and document receipt. Exit `1` means Telegram rejected it, `2` means nothing was sent, and `3` means delivery is unknown. Text and Markdown use their existing text receipts and stderr status messages. The CLI omits the token, chat ID and raw API response from its output.
 
 Never automatically retry, including on rate limits, timeouts, interrupted responses or an unknown result: the whole document and caption may already have arrived. Verify in the chat before any manually authorized retry; do not use `getUpdates`. There is no multi-request partial success within an invocation. If separate earlier calls already sent a summary or another part, preserve those confirmed results and do not resend the whole set. Report exactly which calls were confirmed and which remain unknown. This CLI does not provide a persistent duplicate-send journal; do not start concurrent or repeated invocations for the same delivery.
 
-See [README.md](README.md) or [README.zh-CN.md](README.zh-CN.md) for limits and isolated tests. Do not claim that an automatic notification integration exists merely because this CLI works.
+See the usage and test details. [English README](README.md) · [中文 README](README.zh-CN.md)

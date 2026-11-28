@@ -1,13 +1,17 @@
 """Offline transport checks and a real curl upload to a loopback HTTPS fixture."""
+import contextlib
 from email.parser import BytesParser
 from email.policy import default
+import hashlib
 import http.server
+import io
 import json
 import os
 from pathlib import Path
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -15,7 +19,13 @@ from unittest.mock import patch
 
 import curl_transport as transport
 from secure_config import write_config
-from telegram_send import send_document, send_message
+import telegram_send as cli
+from telegram_send import send_document, send_message, send_mp4
+
+
+MP4_BYTES = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom\x00\xff\r\n\x80\x00"
+MP4_NAME = "验收原片.mp4"
+MP4_SHA256 = hashlib.sha256(MP4_BYTES).hexdigest()
 
 
 def response(data, http=200):
@@ -25,6 +35,12 @@ def response(data, http=200):
 def accepted(chat=100):
     return {"ok": True, "result": {"message_id": 42, "chat": {"id": chat},
                                    "document": {"file_id": "synthetic-file"}}}
+
+
+def accepted_mp4(chat=100):
+    data = accepted(chat)
+    data["result"]["document"].update(file_name=MP4_NAME, mime_type="video/mp4", file_size=len(MP4_BYTES))
+    return data
 
 
 class ParseTest(unittest.TestCase):
@@ -57,6 +73,19 @@ class ParseTest(unittest.TestCase):
         del data["result"]["document"]
         self.assertEqual(transport.parse_result(0, response(data), 100, kind="document"),
                          {"state": "unknown"})
+
+    def test_mp4_requires_matching_document_metadata(self):
+        cases = [accepted(), accepted_mp4(chat=-100)]
+        for field, wrong in [("file_id", " "), ("file_name", "other.mp4"), ("mime_type", "text/plain"),
+                             ("file_size", len(MP4_BYTES) + 1), ("file_size", str(len(MP4_BYTES)))]:
+            data = accepted_mp4()
+            data["result"]["document"][field] = wrong
+            cases.append(data)
+        for data in cases:
+            with self.subTest(data=data):
+                result = transport.parse_result(0, response(data), 100, kind="mp4",
+                                                filename=MP4_NAME, size=len(MP4_BYTES))
+                self.assertEqual(result, {"state": "unknown"})
 
 
 class InvokeTest(unittest.TestCase):
@@ -150,6 +179,8 @@ class LoopbackTest(unittest.TestCase):
                 status = 429 if cls.mode == "rejected" else 200
                 data = ({"ok": False, "error_code": 429, "description": "synthetic rejection"}
                         if status == 429 else accepted(-100 if cls.mode == "wrong_chat" else 100))
+                if cls.mode == "accepted_mp4":
+                    data = accepted_mp4()
                 if cls.mode == "malformed":
                     payload = b"incomplete response"
                 else:
@@ -175,6 +206,8 @@ class LoopbackTest(unittest.TestCase):
         cls.document = cls.root / "测试日报.md"
         cls.content = "# 合成日报\n\n正文 **bold** 🤖\n".encode()
         cls.document.write_bytes(cls.content)
+        cls.mp4 = cls.root / MP4_NAME
+        cls.mp4.write_bytes(MP4_BYTES)
 
     @classmethod
     def stop_server(cls):
@@ -196,22 +229,90 @@ class LoopbackTest(unittest.TestCase):
             fixture_options += b"max-time = 0.05\n"
         return transport.invoke(config + fixture_options, fd, chat, kind=kind)
 
-    def test_actual_curl_multipart_bytes_filename_caption_and_single_request(self):
-        caption = '摘要\n第二行 "quoted" \\ @file;type=test 🤖'
-        result = send_document(self.config, self.document, caption, self.runner)
-        self.assertEqual(result["state"], "sent")
+    def document_parts(self):
         self.assertEqual(len(self.requests), 1)
         path, content_type, body = self.requests[0]
         self.assertTrue(path.endswith("/sendDocument"))
         envelope = ("Content-Type: " + content_type + "\r\nMIME-Version: 1.0\r\n\r\n").encode()
         parts = list(BytesParser(policy=default).parsebytes(envelope + body).iter_parts())
         fields = {part.get_param("name", header="content-disposition"): part for part in parts}
+        self.assertEqual(len(fields), len(parts))
+        return fields
+
+    def test_actual_curl_multipart_bytes_filename_caption_and_single_request(self):
+        caption = '摘要\n第二行 "quoted" \\ @file;type=test 🤖'
+        result = send_document(self.config, self.document, caption, self.runner)
+        self.assertEqual(result["state"], "sent")
+        fields = self.document_parts()
         self.assertEqual(set(fields), {"chat_id", "document", "caption", "disable_content_type_detection"})
         self.assertEqual(fields["document"].get_payload(decode=True), self.content)
         self.assertEqual(fields["document"].get_filename(), self.document.name)
         self.assertEqual(fields["document"].get_content_type(), "text/markdown")
         self.assertEqual(fields["caption"].get_payload(decode=True).decode(), caption)
         self.assertEqual(fields["chat_id"].get_payload(decode=True), b"100")
+
+    def test_mp4_cli_uploads_the_exact_bytes_once_and_prints_verified_receipt(self):
+        type(self).mode = "accepted_mp4"
+        caption = '验收版\n"quoted" \\ @file;type=test 🤖'
+        make_config = transport.request_config
+
+        def local_ca(*args, **kwargs):
+            return make_config(*args, **kwargs) + f'cacert = "{self.cert}"\n'.encode()
+
+        argv = ["telegram_send.py", "--config", str(self.config), "--document", str(self.mp4),
+                "--sha256", MP4_SHA256.upper()]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(transport, "request_config", side_effect=local_ca), patch.object(sys, "argv", argv), \
+                patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(caption.encode()))), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            self.assertEqual(cli.main(), 0)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(json.loads(stdout.getvalue()), {"state": "sent", "message_id": 42, "file_name": MP4_NAME,
+                         "file_size": len(MP4_BYTES), "sha256": MP4_SHA256})
+        fields = self.document_parts()
+        self.assertEqual(set(fields), {"chat_id", "document", "caption", "disable_content_type_detection"})
+        self.assertEqual(fields["document"].get_payload(decode=True), MP4_BYTES)
+        self.assertEqual(fields["document"].get_filename(), MP4_NAME)
+        self.assertEqual(fields["document"].get_content_type(), "video/mp4")
+        self.assertEqual(fields["caption"].get_payload(decode=True).decode(), caption)
+        self.assertEqual(fields["chat_id"].get_payload(decode=True), b"100")
+        self.assertEqual(fields["disable_content_type_detection"].get_payload(decode=True), b"true")
+
+    def test_mp4_preflight_rejects_invalid_inputs_before_transport(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(transport, "invoke") as invoke:
+            root = Path(root)
+            large = root / "oversize.mp4"
+            with large.open("wb") as file:
+                file.truncate(50_000_001)
+            empty = root / "empty.mp4"
+            empty.touch()
+            for path, sha, caption, filename in [(large, MP4_SHA256, "", MP4_NAME),
+                                                  (empty, MP4_SHA256, "", MP4_NAME),
+                                                  (self.mp4, "0" * 64, "", MP4_NAME),
+                                                  (self.mp4, "invalid", "", MP4_NAME),
+                                                  (self.mp4, MP4_SHA256, "", "../unsafe.mp4"),
+                                                  (self.mp4, MP4_SHA256, "🤖" * 513, MP4_NAME)]:
+                with self.subTest(path=path, sha=sha, filename=filename), self.assertRaises(ValueError):
+                    send_mp4(self.config, path, sha, caption, filename=filename)
+            invoke.assert_not_called()
+        self.assertEqual(self.requests, [])
+
+    def test_mp4_exact_upload_limit_and_empty_caption(self):
+        with tempfile.TemporaryDirectory() as root:
+            mp4 = Path(root) / MP4_NAME
+            with mp4.open("wb") as file:
+                file.truncate(50_000_000)
+            digest = hashlib.sha256()
+            zeroes = b"\x00" * 1_000_000
+            for _ in range(50):
+                digest.update(zeroes)
+            with patch.object(transport, "invoke", return_value={"state": "unknown"}) as invoke:
+                self.assertEqual(send_mp4(self.config, mp4, digest.hexdigest()), {"state": "unknown"})
+                invoke.assert_called_once()
+                config = invoke.call_args.args[0]
+                self.assertNotIn(b"caption=", config)
+                self.assertIn(b"retry = 0", config)
+                self.assertEqual(invoke.call_args.kwargs["size"], 50_000_000)
 
     def test_actual_curl_legacy_json_text(self):
         def runner(config, fd, chat):
