@@ -1,6 +1,6 @@
 # Telegram Send
 
-Send text or UTF-8 Markdown documents to a Telegram bot chat using a small on-demand CLI and an agent skill. Requires Linux, Python 3 and `/usr/bin/curl`; it does not install a service or Python packages.
+Send text, UTF-8 Markdown documents, or original MP4 files to a Telegram bot chat using an on-demand CLI and an agent skill. Requires Linux, Python 3 and `/usr/bin/curl`.
 
 Install as a Codex skill, then restart your agent session:
 
@@ -34,18 +34,28 @@ python3 scripts/telegram_send.py --config /path/to/private/target.conf \
   --document /path/to/report.md < /path/to/summary.txt
 ```
 
-Use `</dev/null` for no caption. The existing positional message still works; with `--document` it becomes the caption. `--filename report.md` overrides the outgoing basename without exposing local directories. Authorize the recipient and check the file's content, name and source access before sending. Obtain Multica attachments using its authenticated CLI only. The program reads the existing private config; do not open it, log it, or pass credentials through arguments or environment variables.
+Use `</dev/null` for no caption. For Markdown, the existing positional message can also supply the caption. `--filename report.md` overrides the outgoing basename without exposing local directories. Check the recipient's authorization and the file's content, name and source access before sending. Obtain Multica attachments using its authenticated CLI. Give the sender the existing private config path and keep credentials out of arguments, environment variables and logs.
 
 | Input | CLI limit |
 | --- | --- |
 | Text | 1–3500 UTF-16 units (existing conservative limit) |
 | Document caption | 0–1024 UTF-16 units, plain text |
-| File | Nonempty regular UTF-8 file, no NUL, at most 20 MiB; no final symlink/FIFO/device |
-| Outgoing basename | `.md` or `.markdown`, up to 128 UTF-8 bytes; letters, numbers, spaces and `._()-` only; no leading dot or surrounding whitespace |
+| Markdown file | Nonempty regular UTF-8 file, no NUL, at most 20 MiB |
+| MP4 file | Nonempty regular file, at most 50,000,000 bytes, with an expected SHA-256 |
+| Outgoing basename | `.md`, `.markdown` or `.mp4`, up to 128 UTF-8 bytes with letters, numbers, spaces and `._()-`. Leading dots and surrounding whitespace are rejected. |
 
-The official API allows [4096 text characters](https://core.telegram.org/bots/api#sendmessage), [1024 caption characters and files up to 50 MB](https://core.telegram.org/bots/api#senddocument). This CLI retains its smaller text/file caps and counts UTF-16 units conservatively (an emoji may count as two). It sends file bytes with multipart `sendDocument`, MIME `text/markdown`, content type detection disabled, and no parse mode. Validation and upload use the same sealed in-memory snapshot. No truncation, text splitting or automatic fallback occurs.
+The CLI counts UTF-16 units conservatively (an emoji may count as two). Files are uploaded with multipart `sendDocument` as `text/markdown` or `video/mp4`, with type detection disabled. The CLI rejects symlinks at the document path, pipes and devices. Validation and upload use the same sealed in-memory snapshot. [Telegram Bot API](https://core.telegram.org/bots/api#senddocument)
 
-One invocation sends one message: the document and caption share a single request. Exit 0 means an accepted API receipt for the configured chat, not proof of human reading. Exit 2 means local validation failed. Exit 1 reports a verified client rejection, an unstartable curl, or an **unknown** result. A timeout, disconnect, invalid response, server error or mismatched chat is unknown and may already have delivered; never automatically retry or send a fallback. A verified HTTP 4xx API rejection is reported without its potentially sensitive description. If earlier separate calls succeeded, keep their receipts and do not resend those parts; check the chat before any manually authorized retry of an unknown call. No persistent deduplication is provided. Do not use `getUpdates` to verify delivery or change existing bot/background rules.
+Send a downloadable original MP4 using the expected hash from the approved source:
+
+```sh
+python3 scripts/telegram_send.py --config /path/to/private/target.conf \
+  --document /path/to/final.mp4 --sha256 "$expected_sha256" < /dev/null
+```
+
+For a caption, give the command UTF-8 text on stdin. MP4 exit `0` returns a verified JSON receipt with the message ID, file name, byte count and SHA-256. Exit `1` means explicitly rejected, `2` means unsent, and `3` means delivery unknown. Record the MP4 receipt separately from any acceptance text already sent.
+
+One invocation sends one message. For text and Markdown, exit `0` means Telegram accepted the message and returned a matching receipt. Exit `2` means local validation failed. Exit `1` reports a verified rejection, an unstartable curl, or an unknown result in stderr. Treat timeouts, disconnects, invalid responses, server errors and receipt mismatches as unknown. Keep any earlier confirmed receipts and verify the chat before a manually authorized retry. The CLI never automatically retries or changes bot rules.
 
 Run isolated tests (Python standard library, Linux, curl and OpenSSL):
 
